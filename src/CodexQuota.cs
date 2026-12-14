@@ -17,6 +17,9 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using MediaPlayer = System.Windows.Media.MediaPlayer;
 
+[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyInformationalVersion("1.3.0")]
+
 sealed class QuotaWindow
 {
     public readonly double Remaining;
@@ -490,7 +493,7 @@ sealed class QuotaReader
                 process.BeginErrorReadLine();
                 try
                 {
-                    process.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"codex_quota_widget\",\"version\":\"1.1.0\"}}}");
+                    process.StandardInput.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"codex_quota_widget\",\"version\":\"1.3.0\"}}}");
                     process.StandardInput.WriteLine("{\"method\":\"initialized\"}");
                     process.StandardInput.WriteLine("{\"id\":2,\"method\":\"account/rateLimits/read\"}");
                     Task timeout = Task.Delay(8000);
@@ -683,25 +686,39 @@ sealed class WhaleAudio : IDisposable
     bool ready;
     public bool OriginalReady { get { return ready; } }
 
+    internal static readonly string SharedDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexQuotaWidget", "whale-audio");
+
     internal static string AudioDirectory(string prefix)
     {
         string local = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "whale-audio");
         if (File.Exists(Path.Combine(local, prefix + "1.mp3")) &&
             File.Exists(Path.Combine(local, prefix + "2.mp3"))) return local;
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "CodexQuotaWidget", "whale-audio");
+        return SharedDirectory;
     }
 
-    public WhaleAudio(string mp3, string wav, string directory = null)
+    public WhaleAudio(string mp3, string wav, string directory = null, Action changed = null)
     {
-        string path = Path.Combine(directory ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "whale-audio"), mp3);
-        if (File.Exists(path))
+        if (mp3 != null)
         {
-            original = new MediaPlayer();
-            original.MediaOpened += delegate { ready = true; };
-            original.MediaFailed += delegate { ready = false; };
-            original.Open(new Uri(path));
+            string path = Path.Combine(directory ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "whale-audio"), mp3);
+            if (File.Exists(path))
+            {
+                try
+                {
+                    original = new MediaPlayer();
+                    original.MediaOpened += delegate { ready = true; if (changed != null) changed(); };
+                    original.MediaFailed += delegate { ready = false; if (changed != null) changed(); };
+                    original.Open(new Uri(path));
+                }
+                catch (IOException) { ready=false; }
+                catch (NotSupportedException) { ready=false; }
+                catch (InvalidOperationException) { ready=false; }
+                catch (COMException) { ready=false; }
+                catch (UnauthorizedAccessException) { ready=false; }
+            }
         }
+        if (wav == null) return;
         using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(wav))
         {
             if (resource == null) return;
@@ -766,7 +783,12 @@ sealed class WhaleAudio : IDisposable
 
     public void Dispose()
     {
-        if (original != null) original.Close();
+        if (original != null)
+        {
+            try { original.Close(); }
+            catch (InvalidOperationException) { }
+            catch (COMException) { }
+        }
         DisposeFallback();
     }
 }
@@ -790,6 +812,7 @@ sealed class WidgetPreferences
     public bool RecoveryWarning { get; set; }
     public int? LongReplySeconds { get; set; }
     public int? CostThreshold { get; set; }
+    public bool? BrushEnabled, PullEnabled, PressEnabled;
     public bool? BanterBubble { get; set; }
     public int? ShortWarningPercent { get; set; }
     public int? LongWarningPercent { get; set; }
@@ -820,6 +843,13 @@ sealed class PressSpring
         started = now;
     }
 
+    public void Tap(long now)
+    {
+        Sample(now,out origin,out speed);
+        speed=Math.Min(18, speed*.86+7.5);
+        started=now;
+    }
+
     void Sample(long now, out double current, out double velocity)
     {
         double t = Math.Max(0, now - started) / 1000.0;
@@ -842,7 +872,7 @@ sealed class PressSpring
     }
 }
 
-sealed class Widget : Form
+sealed partial class Widget : Form
 {
     const int WidthPx = 262;
     const int BadgeHeight = 180;
@@ -852,7 +882,9 @@ sealed class Widget : Form
     const int TurnMs = 245;
     const int QuotaHotKeyId = 1;
     const int HideHotKeyId = 2;
-    const int BuiltInSound = 2;
+    // Keep the 1.x persisted IDs 0/1 for local originals and 2 for the original built-in sound.
+    const int BuiltInSound = 2, DuckSound = 3, DropSound = 4;
+    static readonly string[] SoundNames = { "小黄鸭原声", "本地原声 2", "经典提示音", "软胶鸭", "水滴" };
     const uint CtrlAltNoRepeat = 0x0002 | 0x0001 | 0x4000;
     const float MinScale = 0.65f;
     const float MaxScale = 1.8f;
@@ -986,7 +1018,7 @@ sealed class Widget : Form
     long saveAt = long.MaxValue;
     readonly string preferencePath;
 
-    public Widget(QuotaReader source, bool desktop, string preferences = null)
+    public Widget(QuotaReader source, bool desktop, string preferences = null, string audioDirectory = null)
     {
         this.source = source;
         this.desktop = desktop;
@@ -1002,10 +1034,17 @@ sealed class Widget : Form
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
         Cursor = Cursors.Hand;
-        string duck = WhaleAudio.AudioDirectory("Ya");
-        string alternate = WhaleAudio.AudioDirectory("D");
-        pressSounds = new[] { new WhaleAudio("Ya1.mp3", "press.wav", duck), new WhaleAudio("D1.mp3", "press.wav", alternate) };
-        releaseSounds = new[] { new WhaleAudio("Ya2.mp3", "release.wav", duck), new WhaleAudio("D2.mp3", "release.wav", alternate) };
+        string duck = audioDirectory ?? WhaleAudio.AudioDirectory("Ya");
+        string alternate = audioDirectory ?? WhaleAudio.AudioDirectory("D");
+        Action audioReady = delegate { if (page == 2) drawn=false; };
+        pressSounds = new[] {
+            new WhaleAudio("Ya1.mp3", null, duck, audioReady), new WhaleAudio("D1.mp3", null, alternate, audioReady),
+            new WhaleAudio(null, "press.wav"), new WhaleAudio(null, "duck-down.wav"), new WhaleAudio(null, "drop-down.wav")
+        };
+        releaseSounds = new[] {
+            new WhaleAudio("Ya2.mp3", null, duck, audioReady), new WhaleAudio("D2.mp3", null, alternate, audioReady),
+            new WhaleAudio(null, "release.wav"), new WhaleAudio(null, "duck-up.wav"), new WhaleAudio(null, "drop-up.wav")
+        };
         actions.Items.Add("查看额度", null, delegate { ShowQuotaNow(); });
         actions.Items.Add("刷新额度", null, delegate { ShowQuotaNow(); RefreshQuota(); RefreshLiveQuota(); });
         var copy = new ToolStripMenuItem("复制额度摘要");
@@ -1016,7 +1055,7 @@ sealed class Widget : Form
         stats.DropDownOpening += delegate { PopulateStats(stats); };
         actions.Items.Add(stats);
         actions.Opening += delegate { copy.Enabled = snapshot != null; };
-        var relax = new ToolStripMenuItem("解压模式") { CheckOnClick = true, Checked = relaxMode };
+        var relax = new ToolStripMenuItem("解压模式（Shift + 左键打开设置）") { CheckOnClick = true, Checked = relaxMode };
         relax.CheckedChanged += delegate
         {
             relaxMode = relax.Checked;
@@ -1047,52 +1086,20 @@ sealed class Widget : Form
         hideItem = new ToolStripMenuItem("隐藏挂件  Ctrl+Alt+W");
         hideItem.Click += delegate { ToggleManualHide(); };
         actions.Items.Add(hideItem);
-        var audio = new ToolStripMenuItem("声音");
-        var muteOption = new ToolStripMenuItem("静音") { CheckOnClick = true, Checked = muted };
-        var sounds = new ToolStripMenuItem("按压音效");
-        muteOption.CheckedChanged += delegate
-        {
-            muted = muteOption.Checked;
-            audio.Text = muted ? "声音（静音中）" : "声音";
-            UpdateSoundChoices(sounds);
-            ScheduleSave();
-            if (!muted) Play(pressSounds, ActiveSoundSet());
-        };
-        audio.Text = muted ? "声音（静音中）" : "声音";
-        audio.DropDownItems.Add(muteOption);
-        string[] names = { "小黄鸭原声 · MeteorNOX", "音效 1 原声 · MeteorNOX", "内置提示音" };
-        for (int i = 0; i < names.Length; i++)
-        {
-            int selected = i;
-            var choice = new ToolStripMenuItem(names[selected]);
-            choice.Click += delegate
+        actions.Items.Add("打开本地音效目录", null, delegate {
+            try
             {
-                soundSet = selected;
-                UpdateSoundChoices(sounds);
-                ScheduleSave();
-                Play(pressSounds, ActiveSoundSet());
-            };
-            sounds.DropDownItems.Add(choice);
-        }
-        UpdateSoundChoices(sounds);
-        sounds.DropDownOpening += delegate { UpdateSoundChoices(sounds); };
-        actions.Opening += delegate { UpdateSoundChoices(sounds); };
-        audio.DropDownItems.Add(sounds);
-        var levels = new ToolStripMenuItem("音量");
-        foreach (int level in new[] { 30, 50, 70, 100 })
-        {
-            var choice = new ToolStripMenuItem(level + "%") { Checked = (int)Math.Round(volume * 100) == level, Tag = level };
-            choice.Click += delegate
-            {
-                volume = (int)choice.Tag / 100.0;
-                foreach (ToolStripMenuItem item in levels.DropDownItems) item.Checked = item == choice;
-                ScheduleSave();
-                Play(pressSounds, ActiveSoundSet());
-            };
-            levels.DropDownItems.Add(choice);
-        }
-        audio.DropDownItems.Add(levels);
-        actions.Items.Add(audio);
+                Directory.CreateDirectory(WhaleAudio.SharedDirectory);
+                Process.Start(new ProcessStartInfo(WhaleAudio.SharedDirectory) { UseShellExecute=true });
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        });
+        actions.Items.Add("v1.3.0 · 查看更新说明", null, delegate {
+            try { Process.Start(new ProcessStartInfo("https://github.com/jishu12345/Codex-Quota-Dragon#更新与卸载") { UseShellExecute=true }); }
+            catch (System.ComponentModel.Win32Exception) { }
+        });
         var snap = new ToolStripMenuItem("松手时贴边") { CheckOnClick = true, Checked = !freePlacement };
         snap.CheckedChanged += delegate { freePlacement = !snap.Checked; ScheduleSave(); };
         placement.DropDownItems.Add(snap);
@@ -1193,6 +1200,15 @@ sealed class Widget : Form
         actions.Items.Add(placement);
         actions.Items.Add(new ToolStripSeparator());
         actions.Items.Add("退出", null, delegate { Close(); });
+        // The bubble owns everyday controls. Only expose secondary commands in More.
+        placement.Available = timing.Available = banter.Available = false;
+        alert.Available = restored.Available = false;
+        alerts.Text = "低额度阈值";
+        costs.DropDownOpening += delegate {
+            int[] thresholds = { 0, 1, 3, 5, 10, -1 };
+            for(int i=0;i<thresholds.Length;i++)
+                ((ToolStripMenuItem)costs.DropDownItems[i]).Checked=costThreshold==thresholds[i];
+        };
         FormClosing += delegate
         {
             if (pendingCost != null) FinishPending(null);
@@ -1203,15 +1219,19 @@ sealed class Widget : Form
         tick.Tick += delegate { UpdateWidget(); };
         MouseDown += PressWidget;
         MouseMove += DragWidget;
+        MouseLeave += delegate { strokeLength = 0; strokeAt = -1000; };
         MouseUp += ClickWidget;
         MouseCaptureChanged += delegate
         {
             if (pressed && !Capture)
             {
+                EndPull(motion.ElapsedMilliseconds);
                 pressed = false;
                 dragging = false;
                 startReleaseAt = long.MaxValue;
-                spring.Set(false, motion.ElapsedMilliseconds);
+                held=MouseButtons.None;
+                LetGo(motion.ElapsedMilliseconds);
+                tick.Start();
                 Cursor = Cursors.Hand;
                 drawn = false;
             }
@@ -1226,6 +1246,7 @@ sealed class Widget : Form
             ReleaseHiddenIcon();
             foreach (WhaleAudio sound in pressSounds.Concat(releaseSounds)) sound.Dispose();
             if (character != null) character.Dispose();
+
         };
     }
 
@@ -1254,8 +1275,11 @@ sealed class Widget : Form
             longWarningPercent = ValidWarning(settings.LongWarningPercent);
             if (settings.LongReplySeconds.HasValue && new[] { 0, 60, 120, 300 }.Contains(settings.LongReplySeconds.Value))
                 longReplySeconds = settings.LongReplySeconds.Value;
+            enableBrush=settings.BrushEnabled ?? true;
+            enablePress=settings.PressEnabled ?? true;
+            enablePull=settings.PullEnabled ?? true;
             muted = settings.Muted;
-            soundSet = settings.Sound >= 0 && settings.Sound <= BuiltInSound ? settings.Sound : 0;
+            soundSet = settings.Sound >= 0 && settings.Sound < SoundNames.Length ? settings.Sound : 0;
             if (settings.Volume > 0 && settings.Volume <= 1) volume = settings.Volume.Value;
             if (settings.HideAfter == 0 || settings.HideAfter == 5000 || settings.HideAfter == 10000)
                 bubbleStay = settings.HideAfter;
@@ -1268,7 +1292,7 @@ sealed class Widget : Form
 
     void ScheduleSave()
     {
-        if (!desktop) saveAt = motion.ElapsedMilliseconds + 350;
+        if (!desktop) {saveAt = motion.ElapsedMilliseconds + 350; tick.Start();}
     }
 
     void SavePreferences()
@@ -1285,9 +1309,13 @@ sealed class Widget : Form
                 CostThreshold = costThreshold,
                 ClickThroughPages = clickThroughPages, LowWarning = lowWarning, RelaxMode = relaxMode,
                 QuotaShortcut = quotaShortcut, RecoveryWarning = recoveryWarning, LongReplySeconds = longReplySeconds,
+                BrushEnabled=enableBrush, PullEnabled=enablePull, PressEnabled=enablePress,
                 BanterBubble = banterBubble, ShortWarningPercent = shortWarningPercent, LongWarningPercent = longWarningPercent
             };
-            File.WriteAllText(preferencePath, new JavaScriptSerializer().Serialize(settings));
+            string temporary=preferencePath+".tmp";
+            File.WriteAllText(temporary, new JavaScriptSerializer().Serialize(settings));
+            if (File.Exists(preferencePath)) File.Replace(temporary,preferencePath,null);
+            else File.Move(temporary,preferencePath);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -1330,6 +1358,18 @@ sealed class Widget : Form
             if (ZoomCharacter(cursor, delta))
             {
                 message.Result = IntPtr.Zero;
+                return;
+            }
+        }
+        // WinForms releases mouse capture after the first button goes up.
+        // Consume the intermediate release so a two-button hold remains captured.
+        if(pressed && (message.Msg==0x202 || message.Msg==0x205))
+        {
+            MouseButtons up = message.Msg==0x202 ? MouseButtons.Left : MouseButtons.Right;
+            if ((held & up)==0) return;
+            if (held!=up)
+            {
+                ClickWidget(this,new MouseEventArgs(up,1,0,0,0));
                 return;
             }
         }
@@ -1475,8 +1515,8 @@ sealed class Widget : Form
             cost.Measure(before, after, reason);
             SaveCost(cost);
         }
-        if (costThreshold >= 0 && cost.Peak >= costThreshold) ShowCost(cost, false);
-        else if (longReplySeconds > 0 && duration >= longReplySeconds * 1000L)
+        if (page==0 && costThreshold >= 0 && cost.Peak >= costThreshold) ShowCost(cost, false);
+        else if (page==0 && longReplySeconds > 0 && duration >= longReplySeconds * 1000L)
             ShowTaskComplete(TimeSpan.FromMilliseconds(duration));
     }
 
@@ -1488,7 +1528,7 @@ sealed class Widget : Form
         pendingStart = null;
         SaveCost(cost);
         if (IsDisposed || Disposing || manuallyHidden || sample == null) return;
-        if (costThreshold > 0 && cost.Peak >= costThreshold) ShowCost(cost, false);
+        if (page==0 && costThreshold > 0 && cost.Peak >= costThreshold) ShowCost(cost, false);
         else if (shownCost == cost && bubbleOpen) drawn = false;
     }
 
@@ -1523,10 +1563,11 @@ sealed class Widget : Form
             drawn = false;
         }
         if (now >= saveAt) SavePreferences();
-        if (now >= startReleaseAt)
+        if (now >= startReleaseAt) LetGo(startReleaseAt);
+        if(page!=0 && !actions.Visible && !pressed && (Control.MouseButtons & (MouseButtons.Left | MouseButtons.Right))!=0)
         {
-            spring.Set(false, startReleaseAt);
-            startReleaseAt = long.MaxValue;
+            Point c=PointToClient(Cursor.Position);
+            if(!IsOverBubble(new PointF(c.X/zoom,c.Y/zoom),now))CloseBubble(now);
         }
         if (now >= releaseSoundAt)
         {
@@ -1534,9 +1575,14 @@ sealed class Widget : Form
             Play(releaseSounds, gestureSound);
         }
         if (now >= closeAt) CloseBubble(now);
-        bool animated = spring.Moving(now) || now - turnAt < TurnMs || now - bubbleAt < 650;
+        if(page!=0) speechAt=-2000;
+        bool speaking=bubbleOpen && now-speechAt<662;
+        speechY=speaking?Voice(now-speechAt):0;
+        bool touchMoving = StepTouch(now);
+        bool animated = speaking || touchMoving || spring.Moving(now) || now-panelAt<180 || now - turnAt < TurnMs || now - bubbleAt < 700;
         bool sliding = now - slideAt < slideMs;
-        tick.Interval = animated || sliding || pressed || releaseSoundAt != long.MaxValue ? 10 : 250;
+        bool fast = animated || sliding || pullPending || releaseSoundAt != long.MaxValue;
+        tick.Interval = fast ? 14 : page!=0 ? 48 : 250;
 
         IntPtr foreground = Native.GetForegroundWindow();
         IntPtr foregroundAnchor = desktop || actions.Visible || foreground == Handle
@@ -1561,7 +1607,7 @@ sealed class Widget : Form
                 Close();
                 return;
             }
-            else if (!bubbleOpen && !desktopPinned) tick.Interval = 1000;
+            else if (!bubbleOpen && !desktopPinned && !fast) tick.Interval = 1000;
         }
         bool activeHost = !desktop && host != IntPtr.Zero && foreground == host;
         bool onDesktop = desktop || desktopPinned;
@@ -1608,7 +1654,7 @@ sealed class Widget : Form
             return;
         }
         usableArea = area;
-        if (pendingRecovery != null && (taskBubble == null || !bubbleOpen))
+        if (page==0 && pendingRecovery != null && (taskBubble == null || !bubbleOpen))
         {
             OpenBubble(now);
             recoveryBubble = pendingRecovery;
@@ -1635,15 +1681,16 @@ sealed class Widget : Form
         bool redraw = lift != bubbleLift || !drawn || box.Size != placed.Size || animated != lastFrameMoving || lastExhausted != exhausted ||
             tapSticker != lastTapSticker ||
             topmostLayer != topmost ||
-            (animated && now - lastDrawAt >= 14) || (bubbleOpen && DateTime.UtcNow >= nextPaint);
+            ((animated || pullPending) && now - lastDrawAt >= 12) || (bubbleOpen && page==0 && DateTime.UtcNow >= nextPaint);
         if (redraw)
         {
             if (!Visible) Show();
-            using (Bitmap rendered = Render(snapshot, zoom, spring.Value(now), now - bubbleAt,
+            using (Bitmap rendered = Render(snapshot, zoom, Squeeze(now), now - bubbleAt,
                 bubbleOpen, detailPage, floatingTask ? 0 : TurnAt(now), recoveryBubble, taskBubble, quip,
                 quipSticker, tapSticker, lift))
                 Native.DrawLayer(Handle, new Point(box.Left, box.Top - lift), rendered);
             bubbleLift = lift;
+            pullPending = false;
             drawn = true;
             lastFrameMoving = animated;
             lastExhausted = exhausted;
@@ -1708,7 +1755,7 @@ sealed class Widget : Form
             startReleaseAt = long.MaxValue;
             releaseSoundAt = long.MaxValue;
             tapStickerUntil = 0;
-            spring.Set(false, now);
+            held=MouseButtons.None; LetGo(now);
             if (bubbleOpen) CloseBubble(now);
             Cursor = Cursors.Hand;
             Hide();
@@ -1728,7 +1775,7 @@ sealed class Widget : Form
         hiddenActions.Items.Add("退出", null, delegate { Close(); });
         hiddenIcon = new NotifyIcon
         {
-            Text = "Codex 额度挂件 · 已隐藏",
+            Text = "Codex 额度挂件 · 单击恢复",
             Icon = SystemIcons.Application,
             ContextMenuStrip = hiddenActions,
             Visible = true
@@ -1850,17 +1897,34 @@ sealed class Widget : Form
         return true;
     }
 
-    async void RefreshQuota()
+    void RefreshQuota()
     {
-        if (reading) return;
+        if (reading || !IsHandleCreated || IsDisposed) return;
         reading = true;
         nextRead = DateTime.UtcNow.AddSeconds(15);
-        try
+        // Only the log scan can run off-thread. Pumped test windows and a normal
+        // Application.Run loop do not always have the same SynchronizationContext.
+        Task.Run(() =>
         {
-            Snapshot latest = await Task.Run(() => source.Read());
-            ShowSnapshot(latest);
-        }
-        finally { reading = false; }
+            Snapshot sample=null;
+            try { sample=source.Read(); }
+            catch(IOException) { }
+            catch(UnauthorizedAccessException) { }
+            catch(ArgumentException) { }
+            catch(InvalidOperationException) { }
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if(IsDisposed || Disposing)return;
+                    reading=false;
+                    ShowSnapshot(sample);
+                    drawn=false;
+                    if(bubbleOpen)UpdateWidget();
+                }));
+            }
+            catch(InvalidOperationException) { /* window closed during the scan */ }
+        });
     }
 
     internal static bool ApiQueryDue(DateTime now, DateTime last, bool running)
@@ -1868,26 +1932,37 @@ sealed class Widget : Form
         return !running && now - last >= TimeSpan.FromSeconds(60);
     }
 
-    async void RefreshLiveQuota()
+    void RefreshLiveQuota()
     {
-        DateTime now = DateTime.UtcNow;
-        if (!ApiQueryDue(now, lastLiveRead, readingLive)) return;
-        readingLive = true;
-        lastLiveRead = now;
-        try
+        DateTime now=DateTime.UtcNow;
+        if(!IsHandleCreated || IsDisposed || !ApiQueryDue(now,lastLiveRead,readingLive))return;
+        readingLive=true;
+        lastLiveRead=now;
+        Task.Run(() => source.ReadLive()).ContinueWith(task =>
         {
-            Snapshot latest = await Task.Run(() => source.ReadLive());
-            ShowSnapshot(latest);
-            if (latest != null && latest.FromApi && !IsDisposed) latestOfficial = latest;
-            if (recoveryWarning && !IsDisposed)
+            Snapshot latest=null;
+            if(task.IsFaulted) { var failure=task.Exception.GetBaseException(); Trace.TraceWarning(failure.GetType().Name); }
+            else if(!task.IsCanceled) latest=task.Result;
+            try
             {
-                string restored = recovery.Observe(latest, WarningLine);
-                if (restored != null)
-                    pendingRecovery = pendingRecovery == null ? restored : pendingRecovery + "  ·  " + restored;
+                BeginInvoke((Action)(() =>
+                {
+                    if(IsDisposed || Disposing)return;
+                    readingLive=false;
+                    ShowSnapshot(latest);
+                    if(latest!=null && latest.FromApi) latestOfficial=latest;
+                    if(recoveryWarning)
+                    {
+                        string restored=recovery.Observe(latest, WarningLine);
+                        if(restored!=null)
+                            pendingRecovery=pendingRecovery==null ? restored : pendingRecovery+"  ·  "+restored;
+                    }
+                    CheckQuotaWarning(latest);
+                    if(bubbleOpen)drawn=false;
+                }));
             }
-            CheckQuotaWarning(latest);
-        }
-        finally { readingLive = false; }
+            catch(InvalidOperationException) { /* window closed during the request */ }
+        },TaskScheduler.Default);
     }
 
     void CheckQuotaWarning(Snapshot latest)
@@ -1896,7 +1971,7 @@ sealed class Widget : Form
         var warning = LowWindows(latest);
         bool crossed = previousWarning != null && warning.Any(minutes => !previousWarning.Contains(minutes));
         previousWarning = warning;
-        if (!Visible || !lowWarning || !crossed) return;
+        if (page!=0 || !Visible || !lowWarning || !crossed) return;
         OpenBubble(motion.ElapsedMilliseconds);
         if (!muted) SystemSounds.Exclamation.Play();
         drawn = false;
@@ -1952,36 +2027,43 @@ sealed class Widget : Form
 
     void ClickWidget(object sender, MouseEventArgs click)
     {
-        if (click.Button == MouseButtons.Left && pressed)
+        if (pressed && (held & click.Button)!=0)
         {
+            held &= ~click.Button;
+            if(held!=MouseButtons.None)
+            {
+                gestureButton=held;
+                extra.Aim(motion.ElapsedMilliseconds,0,16,23);
+                Capture=true;
+                UpdateWidget();
+                return;
+            }
             long now = motion.ElapsedMilliseconds;
             bool moved = dragging;
+            bool right = gestureButton == MouseButtons.Right;
+            EndPull(now);
             pressed = false;
             dragging = false;
             Cursor = Cursors.Hand;
             Capture = false;
             if (playRelease) releaseSoundAt = Math.Max(now, pressedAt + ReleaseDelayMs);
             startReleaseAt = Math.Max(now, pressedAt + MinSquashMs);
-            if (moved) SettlePosition(now);
+            if (moved)
+            {
+                if (!right) SettlePosition(now);
+            }
             else
             {
                 CountTap(now);
-                if (!relaxMode)
+                if (!right && !chord && !relaxMode)
                 {
-                    if (!bubbleOpen) OpenBubble(now);
+                    if (!bubbleOpen || taskBubble!=null || recoveryBubble!=null || (quip!=null && !clickThroughPages)) OpenBubble(now);
                     else if (clickThroughPages) AdvanceBubble(now);
                     else SetBubbleTimeout(now);
                 }
             }
             drawn = false;
             UpdateWidget();
-        }
-        if (click.Button == MouseButtons.Right)
-        {
-            Point pointer = Cursor.Position;
-            Point position = MenuPosition(placed, Screen.FromPoint(pointer).WorkingArea,
-                actions.GetPreferredSize(Size.Empty), pointer);
-            actions.Show(position);
         }
     }
 
@@ -2006,14 +2088,37 @@ sealed class Widget : Form
             tapSeries = now;
             tapCount = 0;
         }
-        if (++tapCount == 6) tapStickerUntil = now + 1700;
+        if (++tapCount >= 6) tapStickerUntil = now + 1700;
     }
 
     void PressWidget(object sender, MouseEventArgs click)
     {
-        if (click.Button != MouseButtons.Left) return;
+        if (click.Button != MouseButtons.Left && click.Button != MouseButtons.Right) return;
         long now = motion.ElapsedMilliseconds;
-        if (taskBubble != null && bubbleOpen)
+        if (pressed)
+        {
+            if (!dragging && click.Button != gestureButton)
+            {
+                chord=true;
+                held|=click.Button;
+                extra.Aim(now,1,27,30);
+                bias.Aim(now,0,21,23);
+                UpdateWidget();
+            }
+            return;
+        }
+        if(click.Button==MouseButtons.Left && (ModifierKeys & Keys.Shift)!=0)
+        {
+            OpenBubble(now); Go(1,now); return;
+        }
+        var local=new PointF(click.X/zoom,click.Y/zoom);
+        if (IsOverBubble(local,now))
+        {
+            if(click.Button!=MouseButtons.Left)return;
+            if(ClickPanel(local.X-BubbleShift(TurnAt(now)),local.Y-speechY,now))return;
+        }
+        else if(page!=0){CloseBubble(now); UpdateWidget();return;}
+        if (click.Button == MouseButtons.Left && taskBubble != null && bubbleOpen && IsOverBubble(local,now))
         {
             if (shownCost != null && !detailPage)
             {
@@ -2024,13 +2129,18 @@ sealed class Widget : Form
             UpdateWidget();
             return;
         }
-        if (IsOverBubble(new PointF(click.X / zoom, click.Y / zoom), now))
+        if (click.Button == MouseButtons.Left && IsOverBubble(local, now))
         {
             AdvanceBubble(now);
             UpdateWidget();
             return;
         }
         FreezeSlide();
+        gestureButton = click.Button;
+        held=gestureButton; chord=false;
+        var neutral=CharacterBounds(character,0,TurnAt(now));
+        float localX=(click.X/zoom-neutral.Left)/neutral.Width;
+        PressAt(now,flipped?1-localX:localX);
         pointerOrigin = PointToScreen(click.Location);
         lastDragPoint = pointerOrigin;
         lastDragAt = now;
@@ -2038,11 +2148,10 @@ sealed class Widget : Form
         offsetOrigin = new Point(placed.Left - homePosition.X, placed.Top - homePosition.Y);
         pressedAt = now;
         startReleaseAt = long.MaxValue;
-        spring.Set(true, now);
         releaseSoundAt = long.MaxValue;
         Capture = true;
         pressed = true;
-        Cursor = Cursors.SizeAll;
+        Cursor = gestureButton == MouseButtons.Left ? Cursors.SizeAll : Cursors.Hand;
         playRelease = now - lastPressSound >= 90;
         if (playRelease)
         {
@@ -2057,9 +2166,7 @@ sealed class Widget : Form
     bool IsOverBubble(PointF position, long now)
     {
         float localX = position.X - BubbleShift(TurnAt(now));
-        float x = (localX - BubbleFrame.Left - BubbleFrame.Width / 2) / (BubbleFrame.Width / 2);
-        float y = (position.Y - BubbleFrame.Top - BubbleFrame.Height / 2) / (BubbleFrame.Height / 2);
-        return bubbleOpen && now - bubbleAt >= 300 && x * x + y * y <= 1;
+        return bubbleOpen && BubbleFrame.Contains(localX, position.Y-speechY);
     }
 
     void SettlePosition(long now)
@@ -2091,9 +2198,24 @@ sealed class Widget : Form
         closeAt = bubbleStay == 0 ? long.MaxValue : now + bubbleStay;
     }
 
+    long speechAt=-2000;
+    float speechY;
+    static float Beat(long t,long length)
+    {
+        if(t<=0 || t>=length)return 0;
+        double v=Math.Sin(Math.PI*t/length);
+        return (float)(v*v);
+    }
+    static float Voice(long t)
+    {
+        return -4.1f*Beat(t,183)+2.3f*Beat(t-183,106)
+             -3.1f*Beat(t-289,151)+1.2f*Beat(t-440,92)-1.45f*Beat(t-532,130);
+    }
     void OpenBubble(long now)
     {
-        if (!bubbleOpen) bubbleAt = now;
+        if(!bubbleOpen || recoveryBubble!=null || quip!=null) speechAt=now+150;
+        if (page!=0) { page=0; panelAt=-1000; drawn=false; }
+        if (!bubbleOpen) { bubbleAt = now; panelAt=-1000; }
         bubbleOpen = true;
         detailPage = false;
         recoveryBubble = null;
@@ -2111,8 +2233,9 @@ sealed class Widget : Form
         else if (detailPage)
         {
             detailPage = false;
+            speechAt=now;
             quip = ChooseQuip();
-            quipSticker = ChooseSticker(QuipBucket(snapshot));
+            quipSticker = now<tapStickerUntil ? "sticker-stop.png" : ChooseSticker(QuipBucket(snapshot));
             SetBubbleTimeout(now);
             drawn = false;
         }
@@ -2155,15 +2278,38 @@ sealed class Widget : Form
 
     void DragWidget(object sender, MouseEventArgs mouse)
     {
-        if (!pressed) return;
+        if (!pressed)
+        {
+            if (speechAt>=0 && IsOverBubble(new PointF(mouse.X/zoom,mouse.Y/zoom),motion.ElapsedMilliseconds))
+            {
+                speechAt=-2000; speechY=0; drawn=false;
+                UpdateWidget();
+            }
+            StrokeHead(mouse);return;
+        }
+        if (chord || (gestureButton==MouseButtons.Right && !enablePull)) return;
         Point pointer = PointToScreen(mouse.Location);
         int dx = pointer.X - pointerOrigin.X;
         int dy = pointer.Y - pointerOrigin.Y;
         if (!dragging && dx * dx + dy * dy < 16 * zoom * zoom) return;
         long now = motion.ElapsedMilliseconds;
+        if (gestureButton == MouseButtons.Right)
+        {
+            if (!dragging)
+            {
+                LetGo(now);
+            }
+            dragging = true;
+            Pull(dx / zoom,dy / zoom,now);
+            pullPending = true;
+            if (now - lastDrawAt >= 12) UpdateWidget();
+            else { tick.Interval = 14; tick.Start(); }
+            return;
+        }
         float milliseconds = Math.Max(8, now - lastDragAt);
         dragVelocity = new PointF(dragVelocity.X * .3f + .7f * (pointer.X - lastDragPoint.X) / milliseconds,
             dragVelocity.Y * .3f + .7f * (pointer.Y - lastDragPoint.Y) / milliseconds);
+        lean.Aim(now,(flipped?1:-1)*3.5*Math.Tanh(dragVelocity.X/zoom),20,18);
         lastDragPoint = pointer;
         lastDragAt = now;
         dragging = true;
@@ -2173,6 +2319,7 @@ sealed class Widget : Form
 
     void CloseBubble(long now)
     {
+        page=0; panelAt=-1000; speechAt=-2000; speechY=0;
         bubbleOpen = false;
         bubbleAt = now;
         closeAt = long.MaxValue;
@@ -2207,27 +2354,36 @@ sealed class Widget : Form
 
     int ActiveSoundSet()
     {
-        return OriginalSetReady(soundSet) ? soundSet : BuiltInSound;
+        if (soundSet >= BuiltInSound || OriginalSetReady(soundSet)) return soundSet;
+        // A missing or still loading pair must never overwrite the user's saved preference.
+        return soundSet == 0 ? DuckSound : DropSound;
     }
 
-    void UpdateSoundChoices(ToolStripMenuItem menu)
+    int NextSoundSet()
     {
-        menu.Text = muted ? "按压音效（静音中）" : "按压音效";
-        int active = ActiveSoundSet();
-        for (int i = 0; i < menu.DropDownItems.Count; i++)
-        {
-            var choice = (ToolStripMenuItem)menu.DropDownItems[i];
-            choice.Available = i == BuiltInSound || OriginalSetReady(i);
-            choice.Checked = i == active;
-        }
+        int next = ActiveSoundSet();
+        do { next=(next+1)%SoundNames.Length; }
+        while (next < BuiltInSound && !OriginalSetReady(next));
+        return next;
     }
 
     void Play(WhaleAudio[] players, int preset)
     {
         if (muted) return;
-        bool original = preset != BuiltInSound;
-        try { players[original ? preset : 0].Play(volume, original); }
+        if (preset < BuiltInSound)
+        {
+            if (OriginalSetReady(preset))
+            {
+                try { players[preset].Play(volume,true); return; }
+                catch (InvalidOperationException) { }
+                catch (COMException) { }
+            }
+            preset = preset==0 ? DuckSound : DropSound;
+        }
+        try { players[preset].Play(volume,false); }
         catch (InvalidOperationException) { }
+        catch (IOException) { }
+        catch (System.ComponentModel.Win32Exception) { }
     }
 
     internal static bool IsExhausted(Snapshot usage, DateTimeOffset now)
@@ -2265,6 +2421,7 @@ sealed class Widget : Form
 
     Bitmap CurrentAvatar(Snapshot usage, bool tapped)
     {
+        if(page!=0 || stroking || dragging || pressed || spring.Moving(motion.ElapsedMilliseconds)) return character;
         if (tapped) return Sticker("sticker-stop.png") ?? character;
         int bucket = QuipBucket(usage);
         if (bucket == 2) return Sprite(true);
@@ -2277,13 +2434,12 @@ sealed class Widget : Form
         return character;
     }
 
-    int DesiredLift(Snapshot usage, float scale, bool tapped)
+    int DesiredLift(Snapshot usage,float scale,bool tapped)
     {
-        if (!bubbleOpen || recoveryBubble != null) return 0;
-        int bucket = QuipBucket(usage);
-        bool sticker = bucket == 2 || (banterBubble && (bucket == 1 || tapped ||
-            (shownCost != null && shownCost.Peak >= 3)));
-        return sticker ? (int)(106 * scale) : 0;
+        if (!bubbleOpen) return 0;
+        if (page!=0 && bubbleLift>0) return bubbleLift;
+        bool tall = tapped || QuipBucket(usage)>0 || (shownCost!=null && shownCost.Peak>=3);
+        return (int)((tall?105:85)*scale);
     }
 
     public Bitmap Render(Snapshot usage, float zoom, double squeeze, long bubbleAge, bool open,
@@ -2301,10 +2457,12 @@ sealed class Widget : Form
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             GraphicsState beforeAvatar = g.Save();
-            g.TranslateTransform(0, lift / zoom);
+            float bob=open && !pressed && !dragging && !stroking ? -speechY*.78f : 0;
+            g.TranslateTransform(0, lift / zoom+Math.Max(0,bob));
             DrawCharacter(g, CurrentAvatar(usage, tapped), squeeze, turn);
             g.Restore(beforeAvatar);
             Bitmap expression = restored != null ? Sticker("sticker-recover.png") : Sticker(banterSticker);
+            if(open)g.TranslateTransform(0,speechY);
             DrawBubble(g, usage, bubbleAge, open, detail, turn, restored, finished, banter, expression);
         }
         return bitmap;
@@ -2317,9 +2475,12 @@ sealed class Widget : Form
         float side = (float)Math.Cos(Math.PI * turn);
         GraphicsState save = g.Save();
         g.TranslateTransform(bounds.Left + bounds.Width / 2, bounds.Bottom);
-        g.RotateTransform((float)(-5 * squeeze * side));
         if (side < 0 && sprite == character) g.ScaleTransform(-1, 1);
-        g.DrawImage(sprite, new RectangleF(-bounds.Width / 2, -bounds.Height, bounds.Width, bounds.Height));
+        long now = poseClock >= 0 ? poseClock : motion.ElapsedMilliseconds;
+        if (Math.Abs(squeeze)>.005 || Math.Abs(lean.Value)>.03 || Math.Abs(hand.Value)>.01 || Math.Abs(reach.Value)>.01)
+            g.InterpolationMode=InterpolationMode.Bilinear;
+        if (sprite == character) DrawAnimatedDragon(g,bounds,now);
+        else g.DrawImage(sprite, new RectangleF(-bounds.Width / 2, -bounds.Height, bounds.Width, bounds.Height));
         g.Restore(save);
     }
 
@@ -2328,7 +2489,7 @@ sealed class Widget : Form
         Bitmap sprite = CurrentAvatar(snapshot, banterBubble && !floatingTask && now < tapStickerUntil);
         if (sprite == null) return false;
         float turn = floatingTask ? 0 : TurnAt(now);
-        RectangleF bounds = CharacterBounds(sprite, spring.Value(now), turn);
+        RectangleF bounds = CharacterBounds(sprite, Squeeze(now), turn);
         if (!bounds.Contains(position)) return false;
         int x = (int)((position.X - bounds.X) * sprite.Width / bounds.Width);
         if (turn > .5f && sprite == character) x = sprite.Width - 1 - x;
@@ -2339,7 +2500,6 @@ sealed class Widget : Form
     static RectangleF CharacterBounds(Bitmap sprite, double squeeze, float turn)
     {
         float squash = (float)Math.Max(-0.65, Math.Min(1.15, squeeze));
-        float lift = Math.Max(0, -squash) * 29;
         float oblique = (float)Math.Abs(Math.Cos(Math.PI * turn));
         float width = 133 * (1 + 0.105f * squash) * (.18f + .82f * oblique);
         float height = 133f * sprite.Height / sprite.Width * (1 - 0.195f * squash);
@@ -2347,7 +2507,7 @@ sealed class Widget : Form
         float inset = Math.Max(0, squash) * 10;
         float center = WidthPx - 66.5f - inset;
         float visualCenter = center + (WidthPx - 2 * center) * turn;
-        float bottom = BadgeHeight - lift - Math.Max(0, squash) * 7;
+        float bottom = BadgeHeight;
         return new RectangleF(visualCenter - width / 2, bottom - height, width, height);
     }
 
@@ -2358,14 +2518,14 @@ sealed class Widget : Form
         float middle = BubblePhase(age, open, 65, 55);
         float large = BubblePhase(age, open, 150, 0);
         float text = BubblePhase(age, open, 245, 0);
-        ThoughtDot(g, Mirror(new RectangleF(139, 148, 8, 6), turn), small, 2);
-        ThoughtDot(g, Mirror(new RectangleF(120, 135, 13, 10), turn), middle, 2.5f);
+        ThoughtDot(g, Mirror(new RectangleF(143, 153, 8, 6), turn), small, 2);
+        ThoughtDot(g, Mirror(new RectangleF(121, 139, 13, 10), turn), middle, 2.5f);
         if (large > 0) DrawBubbleShell(g, large, turn);
         if (text <= 0) return;
 
         GraphicsState save = g.Save();
         g.TranslateTransform(BubbleShift(turn), 0);
-        DrawBubbleContent(g, usage, age, open, detail, text, restored, finished, banter, expression);
+        DrawPages(g, usage, age, open, detail, text, restored, finished, banter, expression);
         g.Restore(save);
     }
 
@@ -2417,7 +2577,7 @@ sealed class Widget : Form
             Label(g, parts[2], new RectangleF(17, 80, 166, 20), 10, Fade(Muted, text), false);
             return;
         }
-        Label(g, detail ? "额度重置时间" : "Codex 剩余额度", new RectangleF(17, 17, 166, 16), 12, Fade(Ink, text), true);
+        Label(g, detail ? "额度重置时间" : "Codex 额度", new RectangleF(17, 17, 166, 16), 12, Fade(Ink, text), true);
         QuotaWindow first = usage == null ? null : usage.Shortest;
         QuotaWindow second = usage != null && usage.Primary != null ? usage.Secondary : null;
         if (detail)
@@ -2431,7 +2591,7 @@ sealed class Widget : Form
         }
         if (first == null)
         {
-            Label(g, "正在读取额度", new RectangleF(17, 52, 166, 24), 13, Fade(Purple, text), true);
+            Label(g, !reading && !readingLive ? "暂无额度记录" : "正在读取额度", new RectangleF(17, 52, 166, 24), 13, Fade(Purple, text), true);
             return;
         }
         float fill = open ? Math.Max(0, Math.Min(1, (age - 245) / 450f)) : 1;
@@ -2480,8 +2640,11 @@ sealed class Widget : Form
             Fade(Color.FromArgb(241, 235, 255), amount), LinearGradientMode.Vertical))
         using (var rim = new Pen(Fade(Color.FromArgb(89, 67, 141), amount), 2.4f))
         {
-            g.FillEllipse(gloss, frame);
-            g.DrawEllipse(rim, frame);
+            using (var outline=BubbleOutline(frame))
+        {
+            g.FillPath(gloss,outline);
+            g.DrawPath(rim,outline);
+        }
         }
     }
 
@@ -2780,5 +2943,363 @@ static class Program
                 Application.Run(application);
             }
         }
+    }
+}
+
+// Closed-form damped motion. Retargeting changes the force, not the pose or velocity.
+sealed class Flex
+{
+    double x, v, target, decay, omega;
+    long stamp;
+    public float Value { get { return (float)x; } }
+    public bool Moving { get { return x!=target || v!=0; } }
+    public void Aim(long now,double goal,double damping,double frequency)
+    {
+        Step(now);
+        target=goal; decay=damping; omega=frequency;
+    }
+    public void Step(long now)
+    {
+        double t=(now-stamp)*.001;
+        if (t<=0) return;
+        stamp=now;
+        if (!Moving) return;
+        double a=x-target,b=(v+decay*a)/omega;
+        double fade=Math.Exp(-t*decay), c=Math.Cos(t*omega), s=Math.Sin(t*omega);
+        x=target+fade*(a*c+b*s);
+        v=fade*omega*(b*c-a*s)-decay*(x-target);
+        if (Math.Abs(x-target)<.002 && Math.Abs(v)<.08) { x=target;v=0; }
+    }
+}
+
+
+sealed partial class Widget
+{
+    long poseClock=-1, strokeAt=-1000, petUntil=-1000, petStart, lastBrush=-1000;
+    float strokeLength,lastStrokeX;
+    MouseButtons gestureButton,held;
+    bool pullPending,chord,stroking;
+    bool enableBrush=true, enablePull=true, enablePress=true;
+    readonly Flex lean=new Flex(),hand=new Flex(),nod=new Flex(),reach=new Flex();
+    readonly Flex bias=new Flex(),extra=new Flex();
+    static double Limit(double x,double m){return Math.Max(-m, Math.Min(m,x));}
+    static float Ease(double t){float v=(float)Limit(Math.Max(0,t),1);return v*v*(3-2*v);}
+    double Squeeze(long now){return enablePress ? spring.Value(now)*.79+extra.Value*.24 : 0;}
+
+    void StrokeHead(MouseEventArgs e)
+    {
+        if(!enableBrush || e.Button!=MouseButtons.None || floatingTask || placed.IsEmpty || page!=0)return;
+        long now=motion.ElapsedMilliseconds;
+        var pt=new PointF(e.X/zoom,e.Y/zoom);
+        var box=CharacterBounds(character,0,TurnAt(now));
+        float x=(pt.X-box.Left)/box.Width,y=(pt.Y-bubbleLift/zoom-box.Top)/box.Height;
+        if(flipped)x=1-x;
+        if(y<.13f || y>.53f || x<.25f || x>.94f || IsOverBubble(pt,now))
+        {
+            strokeLength=0;strokeAt=-1000;return;
+        }
+        if(now-strokeAt>220)strokeLength=0;
+        else strokeLength+=Math.Min(24,Math.Abs(lastStrokeX-pt.X));
+        strokeAt=now;lastStrokeX=pt.X;
+        if(strokeLength<21 && !stroking)return;
+        Brush(x,now);
+        if(!tick.Enabled || now-lastDrawAt>=12)UpdateWidget();
+    }
+
+    void Brush(float x,long now)
+    {
+        if(!stroking){petStart=now;stroking=true;}
+        lastBrush=now;
+        petUntil=now+610;
+        hand.Aim(now,Math.Tanh((x-.565)*5),17,16);
+        nod.Aim(now,1,22,15);
+    }
+    void StopPet(long now)
+    {
+        if(!stroking)return;
+        stroking=false;strokeLength=0;strokeAt=-1000;
+        hand.Aim(now,0,14,15);nod.Aim(now,0,17,16);
+    }
+    void Pull(float x,float y,long now)
+    {
+        if(flipped)x=-x;
+        lean.Aim(now,9.5*Math.Tanh(x/42),52,30);
+        reach.Aim(now,-Math.Tanh(y/37),51,29);
+    }
+    void EndPull(long now)
+    {
+        if(!dragging)return;
+        lean.Aim(now,0,12,23);
+        reach.Aim(now,0,14,24);
+    }
+    void LetGo(long now)
+    {
+        spring.Set(false,now);
+        bias.Aim(now,0,13,25);
+        extra.Aim(now,0,15,23);
+        startReleaseAt=long.MaxValue;
+    }
+    void PressAt(long now,float localX)
+    {
+        StopPet(now);
+        // A short impulse lets very rapid taps be felt even before the preceding hold ends.
+        spring.Set(true,now);
+        spring.Tap(now);
+        double offset=Limit((localX-.56)*2,1);
+        bias.Aim(now,(gestureButton==MouseButtons.Right?4.15:-4.15)+offset*2.1,24,31);
+    }
+    bool StepTouch(long now)
+    {
+        if(stroking && now>=petUntil)StopPet(now);
+        hand.Step(now);nod.Step(now);lean.Step(now);reach.Step(now);bias.Step(now);extra.Step(now);
+        return stroking || hand.Moving || nod.Moving || lean.Moving || reach.Moving || bias.Moving || extra.Moving;
+    }
+
+    // A single intact sprite, anchored at the base. No cuts, masks or painted facial features.
+    void DrawAnimatedDragon(Graphics g,RectangleF bounds,long now)
+    {
+        float nudge=0;
+        if(stroking && now-lastBrush>155)
+        {
+            double t=Limit((now-lastBrush-155)/425.0,1);
+            nudge=(float)Math.Pow(Math.Sin(Math.PI*t),2)*Ease((lastBrush-petStart)/310.0);
+        }
+        float angle=lean.Value+hand.Value*(5.3f+1.7f*nudge)+(enablePress?bias.Value:0);
+        float lift=reach.Value*.15f-nod.Value*.046f+nudge*.074f;
+        // Leave room for the character at the docked edge.
+        // The original bust has a straight crop. Keep both corners below the window edge.
+        float depth=(float)Math.Abs(Math.Sin(angle*Math.PI/180))*bounds.Width*.53f;
+        g.TranslateTransform(-Math.Max(angle,0)*1.15f-Math.Max(0,-lift)*23,depth);
+        g.RotateTransform(angle);
+        g.ScaleTransform(1-lift*.36f,1+lift);
+        g.DrawImage(character,new RectangleF(-bounds.Width/2,-bounds.Height,bounds.Width,bounds.Height));
+    }
+}
+
+sealed partial class Widget
+{
+    int page, previousPage;
+    long panelAt=-1000;
+    static readonly string[] panelTitles={"","龙娘设置","声音","互动","提醒","显示"};
+    static readonly Color Accent=Color.FromArgb(120,86,180),Lilac=Color.FromArgb(234,225,250);
+    static GraphicsPath BubbleOutline(RectangleF r)
+    {
+        var path=new GraphicsPath();
+        float x=r.Left, y=r.Top, w=r.Width, h=r.Height;
+        path.AddBezier(x+w/2,y, x+.12f*w,y, x,y+h*.085f, x,y+h/2);
+        path.AddBezier(x,y+h/2, x,y+h*.915f, x+.12f*w,y+h, x+w/2,y+h);
+        path.AddBezier(x+w/2,y+h, x+.88f*w,y+h, x+w,y+h*.915f, x+w,y+h/2);
+        path.AddBezier(x+w,y+h/2, x+w,y+h*.085f, x+.88f*w,y, x+w/2,y);
+        path.CloseFigure();
+        return path;
+    }
+    static GraphicsPath RoundBox(RectangleF r,float radius)
+    {
+        var p=new GraphicsPath();
+        float d=2*radius;
+        p.AddArc(r.Left,r.Top,d,d,180,90);p.AddArc(r.Right-d,r.Top,d,d,270,90);
+        p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);p.AddArc(r.Left,r.Bottom-d,d,d,90,90);
+        p.CloseFigure();return p;
+    }
+    static void Pill(Graphics g,float x,float y,float w,float h,Color color,float alpha)
+    {
+        using(var shape=RoundBox(new RectangleF(x,y,w,h),Math.Min(10,h/2)))
+        using(var brush=new SolidBrush(Fade(color,alpha)))g.FillPath(brush,shape);
+    }
+    static void DrawIconMark(Graphics g,float x,float y,int kind,float alpha)
+    {
+        var save=g.Save();g.TranslateTransform(x,y);
+        using(var p=new Pen(Fade(Accent,alpha),1.55f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})
+        {
+            switch(kind)
+            {
+            case 0:
+                p.Width=2;
+                g.DrawEllipse(p,-4.8f,-4.8f,9.6f,9.6f);
+                for(int i=0;i<8;i++){g.DrawLine(p,0,-4.9f,0,-6.3f);g.RotateTransform(45);}
+                break;
+            case 1:g.DrawLines(p,new[]{new Point(2,-5),new Point(-3,0),new Point(2,5)});break;
+            case 2:
+                g.DrawPolygon(p,new[]{new Point(-6,-2),new Point(-4,-2),new Point(0,-5),new Point(0,5),new Point(-4,2),new Point(-6,2)});
+                g.DrawArc(p,-3,-4,7,8,-45,90);g.DrawArc(p,-5,-7,12,14,-43,86);break;
+            case 3:
+                g.DrawBezier(p,0,5,-12,-2,-4,-9,0,-4);g.DrawBezier(p,0,-4,4,-9,12,-2,0,5);break;
+            case 4:
+                g.DrawBezier(p,-5,3,-3,1,-6,-5,0,-5);g.DrawBezier(p,0,-5,6,-5,3,1,5,3);
+                g.DrawLine(p,-5,3,5,3);g.DrawLine(p,-1,5,1,5);break;
+            case 5:
+                g.DrawRectangle(p,-6,-5,12,8);g.DrawLine(p,0,3,0,5);g.DrawLine(p,-3,5,3,5);break;
+            case 6:g.DrawLine(p,-3,-3,3,3);g.DrawLine(p,3,-3,-3,3);break;
+            }
+        }
+        g.Restore(save);
+    }
+    void DrawPages(Graphics g,Snapshot usage,long age,bool open,bool detail,float alpha,string restored,string finished,string banter,Bitmap expression)
+    {
+        long now=poseClock<0?motion.ElapsedMilliseconds:poseClock;
+        float t=Ease((now-panelAt)/170.0);
+        for(int i=t>=1?1:0;i<2;i++)
+        {
+            int id=i==0?previousPage:page;
+            float a=alpha*(i==0?1-t:t);
+            if(a<=0)continue;
+            var state=g.Save();
+            g.TranslateTransform((i==0?-t:1-t)*(page>previousPage?8:-8),0);
+            if(id==0)
+            {
+                DrawBubbleContent(g,usage,age,open,detail,a,restored,finished,banter,expression);
+                Pill(g,146,16,21,21,Lilac,a); DrawIconMark(g,156.5f,26.5f,0,a);
+                if(!detail && finished==null && restored==null && banter==null)
+                    Label(g,(usage==null?"":usage.FromApi?"实时额度  ·  ":"本地记录  ·  ")+"点气泡看详情",new RectangleF(19,116,162,13),8,Fade(Muted,a),false);
+            }
+            else
+            {
+                DrawIconMark(g,34,25,1,a);DrawIconMark(g,166,25,6,a);
+                Label(g,panelTitles[id],new RectangleF(50,15,100,20),12,Fade(Ink,a),true);
+                if(id==1)
+                {
+                    for(int n=0;n<4;n++)
+                    {
+                        int x=21+82*(n%2),y=40+33*(n/2);
+                        Pill(g,x,y,76,28,Lilac,a);DrawIconMark(g,x+18,y+14,n+2,a);
+                        Label(g,panelTitles[n+2],new RectangleF(x+26,y,38,28),11,Fade(Ink,a),true);
+                    }
+                    Label(g,"隐藏",new RectangleF(26,104,48,22),9,Fade(Purple,a),false);
+                    Label(g,"更多",new RectangleF(76,104,48,22),9,Fade(Purple,a),false);
+                    Label(g,"退出",new RectangleF(126,104,48,22),9,Fade(Purple,a),false);
+                }
+                else if(id==2)
+                {
+                    Row(g,0,"互动音效",!muted,a);
+                    Row(g,1,"点按切换",false,a,SoundNames[ActiveSoundSet()]+"  ›");
+                    Row(g,2,"音量",false,a,(int)Math.Round(volume*100)+"%  ›");
+                    Pill(g,49,112,102,4,Lilac,a);
+                    Pill(g,49,112,(float)(102*volume),4,Accent,a);
+                }
+                else if(id==3)
+                {
+                    Row(g,0,"摸头",enableBrush,a);Row(g,1,"按压回弹",enablePress,a);
+                    Row(g,2,"右键拉扯",enablePull,a);Row(g,3,"表情吐槽",banterBubble,a);
+                }
+                else if(id==4)
+                {
+                    Row(g,0,"低额度提醒",lowWarning,a);Row(g,1,"恢复提醒",recoveryWarning,a);
+                    Row(g,2,"单次消耗",costThreshold>=0,a);
+                    Label(g,"在「更多」中调整阈值",new RectangleF(20,103,160,20),9,Fade(Muted,a),false);
+                }
+                else
+                {
+                    Row(g,0,"自动吸边",!freePlacement,a);
+                    Row(g,1,"挂件大小",false,a,Math.Round(userScale*100)+"%  ›");
+                    Row(g,2,"气泡停留",false,a,(bubbleStay==0?"常驻":bubbleStay/1000+" 秒")+"  ›");
+                    Row(g,3,"位置还原",false,a,"右下角  ›");
+                }
+            }
+            g.Restore(state);
+        }
+    }
+    static void Row(Graphics g,int index,string key,bool on,float a,string choice=null)
+    {
+        float y=49+22*index;
+        if(index>0) using(var p=new Pen(Fade(Lilac,a),.75f)) g.DrawLine(p,30,y-11,170,y-11);
+        using(var font=new Font("Microsoft YaHei UI",10,FontStyle.Regular,GraphicsUnit.Pixel))
+        using(var ink=new SolidBrush(Fade(Ink,a)))
+        using(var fmt=new StringFormat{LineAlignment=StringAlignment.Center,FormatFlags=StringFormatFlags.NoWrap})
+        {
+            var rect=new RectangleF(31,y-10,138,20);
+            g.DrawString(key,font,ink,rect,fmt);
+            if(choice!=null)
+            {
+                fmt.Alignment=StringAlignment.Far;ink.Color=Fade(Purple,a);
+                g.DrawString(choice,font,ink,rect,fmt);
+            }
+            else
+            {
+                Pill(g,142,y-7,27,14,on?Accent:Color.FromArgb(194,185,207),a);
+                using(var b=new SolidBrush(Fade(Color.White,a)))g.FillEllipse(b,on?157:144,y-5,10,10);
+            }
+        }
+    }
+    void Go(int id,long now)
+    {
+        previousPage=page; page=id; panelAt=now; speechAt=-2000; speechY=0;
+        if(id==0)SetBubbleTimeout(now);
+        else {closeAt=long.MaxValue;StopPet(now);}
+        drawn=false;UpdateWidget();
+    }
+    bool ClickPanel(float x,float y,long now)
+    {
+        if(page==0)
+        {
+            if(x<143 || x>178 || y<11 || y>39)return false;
+            Go(1,now);return true;
+        }
+        if(y<38)
+        {
+            if(x<54)Go(page==1?0:1,now);
+            else if(x>146){CloseBubble(now);UpdateWidget();}
+            return true;
+        }
+        if(x<20 || x>180 || y>126)return true;
+        int row=(int)((y-38)/22);
+        if(page==1)
+        {
+            if(y>=104)
+            {
+                if(x<75)ToggleManualHide();
+                else if(x>=125)Close();
+                else
+                {
+                    Point pointer=Cursor.Position;
+                    CloseBubble(now);UpdateWidget();
+                    actions.Show(MenuPosition(placed,Screen.FromPoint(pointer).WorkingArea,
+                        actions.GetPreferredSize(Size.Empty),pointer));
+                }
+            }
+            else Go(2+(x>=100?1:0)+(y>=71?2:0),now);
+            return true;
+        }
+        if(page==2)
+        {
+            if(row==0)muted=!muted;
+            else if(row==1)
+            {
+                soundSet=NextSoundSet();
+            }
+            else if(row==2)volume=volume<.4?.5:volume<.6?.7:volume<.9?1:.3;
+            else if(row==3)volume=Math.Max(.1,Math.Min(1,Math.Round((x-49)/10.2)/10));
+            if (!muted)
+            {
+                gestureSound=ActiveSoundSet();
+                Play(pressSounds,gestureSound);
+                releaseSoundAt=now+120;
+            }
+            else releaseSoundAt=long.MaxValue;
+        }
+        if(page==3)
+        {
+            if(row==0)enableBrush=!enableBrush;
+            if(row==1)enablePress=!enablePress;
+            if(row==2)enablePull=!enablePull;
+            if(row==3)banterBubble=!banterBubble;
+        }
+        if(page==4)
+        {
+            if(row==0){lowWarning=!lowWarning;previousWarning=latestOfficial==null?null:LowWindows(latestOfficial);}
+            if(row==1)
+            {
+                recoveryWarning=!recoveryWarning;recovery.Clear();pendingRecovery=null;
+                if(recoveryWarning)recovery.Observe(latestOfficial,WarningLine);
+            }
+            if(row==2)costThreshold=costThreshold<0?0:-1;
+        }
+        if(page==5)
+        {
+            if(row==0)freePlacement=!freePlacement;
+            if(row==1)userScale=userScale<1?1:userScale<1.3f?1.3f:userScale<1.6f?1.6f:userScale<1.8f?1.8f:.8f;
+            if(row==2)bubbleStay=bubbleStay==5000?10000:bubbleStay==10000?0:5000;
+            if(row==3){SlideTo(Point.Empty,now);TurnTo(false,now);}
+        }
+        ScheduleSave();drawn=false;UpdateWidget();return true;
     }
 }
